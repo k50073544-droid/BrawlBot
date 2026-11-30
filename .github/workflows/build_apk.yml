@@ -1,25 +1,36 @@
-name: Build Android APK from ZIP
+name: Build Android APK
 
 on:
   workflow_dispatch:
   push:
     branches: [ "main" ]
+    paths-ignore: [ "README.md" ]
+
+# Новый пуш отменяет предыдущую (ещё идущую) сборку
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Поменяй число, чтобы сбросить кэш, если он вдруг "испортился"
+  CACHE_VERSION: v1
 
 jobs:
   build-apk:
     runs-on: ubuntu-22.04
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Unzip source bundle
+      # ---------- 1. Распаковка исходников + быстрая проверка (секунды, а не 10 минут) ----------
+      - name: Unzip source bundle and pre-check
         run: |
           ZIP_FILE="brawl_bot_source_v9.zip"
           if [ ! -f "$ZIP_FILE" ]; then
             ZIP_FILE=$(ls -t brawl_bot_source*.zip 2>/dev/null | head -n 1)
           fi
-
           if [ -z "$ZIP_FILE" ] || [ ! -f "$ZIP_FILE" ]; then
             echo "ERROR: No source ZIP archive found in repository root."
             ls -la
@@ -27,55 +38,123 @@ jobs:
           fi
 
           echo "Extracting: $ZIP_FILE"
-          rm -rf app_src
-          mkdir -p app_src
-          unzip -o "$ZIP_FILE" -d app_src
+          rm -rf app_src app_src_tmp
+          mkdir -p app_src_tmp
+          unzip -q -o "$ZIP_FILE" -d app_src_tmp
 
-          if [ ! -f "app_src/buildozer.spec" ]; then
-            SPEC_PATH=$(find app_src -maxdepth 3 -name "buildozer.spec" | head -n 1)
-            if [ -n "$SPEC_PATH" ]; then
-              SPEC_DIR=$(dirname "$SPEC_PATH")
-              echo "Moving project files from $SPEC_DIR to app_src"
-              cp -r "$SPEC_DIR"/. app_src/
-            fi
-          fi
-
-          if [ ! -f "app_src/buildozer.spec" ]; then
+          SPEC_PATH=$(find app_src_tmp -maxdepth 3 -name "buildozer.spec" | head -n 1)
+          if [ -z "$SPEC_PATH" ]; then
             echo "ERROR: buildozer.spec not found inside $ZIP_FILE"
-            find app_src -maxdepth 3
+            find app_src_tmp -maxdepth 3
             exit 1
           fi
+          mv "$(dirname "$SPEC_PATH")" app_src
+          rm -rf app_src_tmp
 
+          echo "--- Pre-check: Python / XML / JSON ---"
+          python3 -m py_compile app_src/main.py
+          python3 - <<'PY'
+          import glob, json, sys
+          import xml.dom.minidom as m
+          bad = 0
+          for f in glob.glob("app_src/res_extra/**/*.xml", recursive=True):
+              try:
+                  m.parse(f)
+              except Exception as e:
+                  print("BAD XML", f, e); bad += 1
+          # manifest_extras.xml - это фрагмент без корня, оборачиваем
+          try:
+              m.parseString('<r xmlns:android="x">' + open("app_src/manifest_extras.xml").read() + '</r>')
+          except Exception as e:
+              print("BAD XML manifest_extras.xml", e); bad += 1
+          try:
+              json.load(open("app_src/settings.json"))
+          except Exception as e:
+              print("BAD JSON settings.json", e); bad += 1
+          sys.exit(1 if bad else 0)
+          PY
+          echo "Pre-check OK"
+
+      # ---------- 2. Окружение ----------
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.10"
 
-      - name: Install Buildozer and system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            git zip unzip openjdk-17-jdk python3-pip autoconf libtool pkg-config \
-            zlib1g-dev libncurses5-dev libncursesw5-dev libtinfo5 cmake \
-            libffi-dev libssl-dev automake
-          python3 -m pip install --upgrade pip
-          python3 -m pip install --upgrade "buildozer==1.5.0" "cython==0.29.36" "setuptools<80"
-
-      - name: Cache Buildozer global directory
-        uses: actions/cache@v4
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
         with:
-          path: ~/.buildozer
-          key: ${{ runner.os }}-buildozer-v6-${{ hashFiles('app_src/buildozer.spec') }}
+          distribution: temurin
+          java-version: "17"
 
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            autoconf automake libtool pkg-config cmake \
+            zlib1g-dev libncurses5-dev libncursesw5-dev libtinfo5 \
+            libffi-dev libssl-dev ccache
+
+      - name: Install Buildozer
+        run: |
+          python3 -m pip install --quiet --upgrade pip
+          python3 -m pip install --quiet "buildozer==1.5.0" "cython==0.29.36" "setuptools<80"
+
+      # ---------- 3. Кэш (главное ускорение) ----------
+      # ~/.buildozer              - Android SDK/NDK и скачанные архивы
+      # app_src/.buildozer        - уже СКОМПИЛИРОВАННЫЕ python3, SDL2, kivy (это и есть ~8 минут)
+      - name: Compute cache key
+        id: key
+        run: |
+          H=$(grep -E '^(requirements|android\.(api|minapi|ndk|ndk_api|archs)|p4a\.)' app_src/buildozer.spec | sha256sum | cut -c1-16)
+          echo "hash=$H" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Buildozer cache
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.buildozer
+            app_src/.buildozer
+          key: buildozer-${{ env.CACHE_VERSION }}-${{ steps.key.outputs.hash }}
+
+      # ---------- 4. Сборка ----------
       - name: Build APK with Buildozer
+        id: build
         working-directory: app_src
+        env:
+          USE_CCACHE: "1"
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
         run: |
-          yes | buildozer android debug
+          set -o pipefail
+          START=$(date +%s)
+          buildozer android debug 2>&1 | tee ../build.log
+          echo "Build time: $(( $(date +%s) - START )) s (cache-hit=${{ steps.cache.outputs.cache-hit }})"
 
-      - name: Upload APK artifact
-        uses: actions/upload-artifact@v4
-        if: always()
+      # Сохраняем кэш даже если сборка упала поздно (Gradle и т.п.),
+      # чтобы следующая попытка не компилировала всё заново.
+      - name: Save Buildozer cache
+        if: always() && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
         with:
-          name: BrawlRouteBot-RedmiNote17Pro5G
+          path: |
+            ~/.buildozer
+            app_src/.buildozer
+          key: buildozer-${{ env.CACHE_VERSION }}-${{ steps.key.outputs.hash }}
+
+      # ---------- 5. Результаты ----------
+      - name: Upload APK artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: BrawlRouteBot
           path: app_src/bin/*.apk
+          if-no-files-found: error
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
           if-no-files-found: ignore
