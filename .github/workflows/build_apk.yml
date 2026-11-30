@@ -15,15 +15,12 @@ jobs:
 
       - name: Unzip source bundle
         run: |
-          ZIP_FILE=""
-          for candidate in brawl_bot_source_v6_1.zip brawl_bot_source_v6.zip brawl_bot_source_v5.zip brawl_bot_source_v4.zip brawl_bot_source_v3.zip brawl_bot_source_v2.zip brawl_bot_source.zip; do
-            if [ -f "$candidate" ]; then
-              ZIP_FILE="$candidate"
-              break
-            fi
-          done
+          ZIP_FILE="brawl_bot_source_v9.zip"
+          if [ ! -f "$ZIP_FILE" ]; then
+            ZIP_FILE=$(ls -t brawl_bot_source*.zip 2>/dev/null | head -n 1)
+          fi
 
-          if [ -z "$ZIP_FILE" ]; then
+          if [ -z "$ZIP_FILE" ] || [ ! -f "$ZIP_FILE" ]; then
             echo "ERROR: No source ZIP archive found in repository root."
             ls -la
             exit 1
@@ -68,12 +65,12 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.buildozer
-          key: ${{ runner.os }}-buildozer-v1-${{ hashFiles('app_src/buildozer.spec') }}
+          key: ${{ runner.os }}-buildozer-v6-${{ hashFiles('app_src/buildozer.spec') }}
 
       - name: Build APK with Buildozer
         working-directory: app_src
         run: |
-          yes | buildozer -v android debug
+          yes | buildozer android debug
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
