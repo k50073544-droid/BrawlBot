@@ -6,14 +6,12 @@ on:
     branches: [ "main" ]
     paths-ignore: [ "README.md" ]
 
-# Новый пуш отменяет предыдущую (ещё идущую) сборку
 concurrency:
   group: build-${{ github.ref }}
   cancel-in-progress: true
 
 env:
-  # Поменяй число, чтобы сбросить кэш, если он вдруг "испортился"
-  CACHE_VERSION: v1
+  CACHE_VERSION: v2
 
 jobs:
   build-apk:
@@ -24,31 +22,38 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # ---------- 1. Распаковка исходников + быстрая проверка (секунды, а не 10 минут) ----------
       - name: Unzip source bundle and pre-check
         run: |
-          ZIP_FILE="brawl_bot_source_v9.zip"
-          if [ ! -f "$ZIP_FILE" ]; then
-            ZIP_FILE=$(ls -t brawl_bot_source*.zip 2>/dev/null | head -n 1)
-          fi
-          if [ -z "$ZIP_FILE" ] || [ ! -f "$ZIP_FILE" ]; then
-            echo "ERROR: No source ZIP archive found in repository root."
-            ls -la
-            exit 1
-          fi
-
-          echo "Extracting: $ZIP_FILE"
           rm -rf app_src app_src_tmp
           mkdir -p app_src_tmp
-          unzip -q -o "$ZIP_FILE" -d app_src_tmp
-
-          SPEC_PATH=$(find app_src_tmp -maxdepth 3 -name "buildozer.spec" | head -n 1)
+          find . -path ./.git -prune -o -path ./app_src_tmp -prune -o -type f -name '*.zip' -print0 |
+          while IFS= read -r -d '' z; do
+            d="app_src_tmp/$(echo "$z" | tr '/.' '__')"
+            mkdir -p "$d"
+            echo "Extracting: $z"
+            unzip -q -o "$z" -d "$d" || true
+          done
+          for i in 1 2 3; do
+            find app_src_tmp -type f -name '*.zip' -print0 |
+            while IFS= read -r -d '' z; do
+              d="${z%.zip}_x"
+              if [ ! -d "$d" ]; then
+                mkdir -p "$d"
+                unzip -q -o "$z" -d "$d" || true
+              fi
+            done
+          done
+          SPEC_PATH=$(find . -path ./.git -prune -o -path ./app_src_tmp -prune -o -name buildozer.spec -print | head -n 1)
           if [ -z "$SPEC_PATH" ]; then
-            echo "ERROR: buildozer.spec not found inside $ZIP_FILE"
-            find app_src_tmp -maxdepth 3
+            SPEC_PATH=$(find app_src_tmp -name buildozer.spec -printf '%T@ %p\n' | sort -rn | head -n 1 | cut -d' ' -f2-)
+          fi
+          if [ -z "$SPEC_PATH" ]; then
+            echo "ERROR: buildozer.spec not found"
+            find . -path ./.git -prune -o -maxdepth 4 -print
             exit 1
           fi
-          mv "$(dirname "$SPEC_PATH")" app_src
+          echo "Using: $SPEC_PATH"
+          cp -r "$(dirname "$SPEC_PATH")" app_src
           rm -rf app_src_tmp
 
           echo "--- Pre-check: Python / XML / JSON ---"
@@ -62,7 +67,6 @@ jobs:
                   m.parse(f)
               except Exception as e:
                   print("BAD XML", f, e); bad += 1
-          # manifest_extras.xml - это фрагмент без корня, оборачиваем
           try:
               m.parseString('<r xmlns:android="x">' + open("app_src/manifest_extras.xml").read() + '</r>')
           except Exception as e:
@@ -75,7 +79,6 @@ jobs:
           PY
           echo "Pre-check OK"
 
-      # ---------- 2. Окружение ----------
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -100,9 +103,27 @@ jobs:
           python3 -m pip install --quiet --upgrade pip
           python3 -m pip install --quiet "buildozer==1.5.0" "cython==0.29.36" "setuptools<80"
 
-      # ---------- 3. Кэш (главное ускорение) ----------
-      # ~/.buildozer              - Android SDK/NDK и скачанные архивы
-      # app_src/.buildozer        - уже СКОМПИЛИРОВАННЫЕ python3, SDL2, kivy (это и есть ~8 минут)
+      - name: Patch p4a manifest (register services)
+        run: |
+          git clone --depth 1 --branch v2024.01.21 https://github.com/kivy/python-for-android.git p4a
+          python3 - <<'PY'
+          import glob
+          extras = open("app_src/manifest_extras.xml", encoding="utf-8").read()
+          files = glob.glob("p4a/pythonforandroid/bootstraps/**/AndroidManifest.tmpl.xml", recursive=True)
+          assert files, "AndroidManifest.tmpl.xml not found"
+          for f in files:
+              s = open(f, encoding="utf-8").read()
+              if "BrawlAccessibilityService" in s:
+                  continue
+              assert "</application>" in s, f
+              s = s.replace("</application>", extras + "\n    </application>", 1)
+              open(f, "w", encoding="utf-8").write(s)
+              print("patched", f)
+          PY
+          python3 -m pip install --quiet ./p4a
+          sed -i "s|^p4a.branch.*|p4a.source_dir = $GITHUB_WORKSPACE/p4a|" app_src/buildozer.spec
+          grep -n "p4a" app_src/buildozer.spec
+
       - name: Compute cache key
         id: key
         run: |
@@ -118,7 +139,6 @@ jobs:
             app_src/.buildozer
           key: buildozer-${{ env.CACHE_VERSION }}-${{ steps.key.outputs.hash }}
 
-      # ---------- 4. Сборка ----------
       - name: Build APK with Buildozer
         id: build
         working-directory: app_src
@@ -131,8 +151,6 @@ jobs:
           buildozer android debug 2>&1 | tee ../build.log
           echo "Build time: $(( $(date +%s) - START )) s (cache-hit=${{ steps.cache.outputs.cache-hit }})"
 
-      # Сохраняем кэш даже если сборка упала поздно (Gradle и т.п.),
-      # чтобы следующая попытка не компилировала всё заново.
       - name: Save Buildozer cache
         if: always() && steps.cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
@@ -142,7 +160,6 @@ jobs:
             app_src/.buildozer
           key: buildozer-${{ env.CACHE_VERSION }}-${{ steps.key.outputs.hash }}
 
-      # ---------- 5. Результаты ----------
       - name: Upload APK artifact
         if: success()
         uses: actions/upload-artifact@v4
